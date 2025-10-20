@@ -1,58 +1,48 @@
-import os
+import time
 import requests
-import msal
-import base64
-from dotenv import load_dotenv
-load_dotenv()
 
+def save_csv(pdf_file, csv_data):
+    csv_file = pdf_file.replace(".pdf", ".csv")
+    with open(csv_file, "wb") as f:
+        f.write(csv_data)
+    print(f"Saved CSV for {pdf_file} as {csv_file}")
 
-CLIENT_ID = os.getenv("CLIENT_ID")
-TENANT_ID = os.getenv("TENANT_ID")
-USERNAME = os.getenv("USERNAME")
-PASSWORD = os.getenv("PASSWORD")  
-DOWNLOAD_DIR = "./mess_menus"
-AUTHORITY = f"https://login.microsoftonline.com/{TENANT_ID}"
-SCOPES = ["https://graph.microsoft.com/.default"]
+def convert_all_to_csv(pdf_files, api_url, max_retries=5):
+    """
+    Converts PDFs to CSV, handling API rate limits dynamically.
+    """
+    for pdf in pdf_files:
+        attempt = 0
+        while attempt <= max_retries:
+            try:
+                with open(pdf, "rb") as f:
+                    response = requests.post(api_url, files={"file": f})
+                
+                if response.status_code == 200:
+                    # Success
+                    save_csv(pdf, response.content)
+                    break  # move to next PDF
 
+                elif response.status_code == 429:  # Rate limit
+                    retry_after = response.headers.get("Retry-After")
+                    if retry_after:
+                        wait_time = int(retry_after)
+                        print(f"Rate limit hit. Waiting {wait_time} seconds (Retry-After)...")
+                    else:
+                        # fallback exponential backoff
+                        wait_time = min(2 ** attempt, 60)
+                        print(f"Rate limit hit. Waiting {wait_time} seconds (exponential backoff)...")
+                    time.sleep(wait_time)
+                    attempt += 1
 
-def get_access_token():
-    app = msal.PublicClientApplication(CLIENT_ID, authority=AUTHORITY)
-    result = app.acquire_token_by_username_password(USERNAME, PASSWORD, scopes=SCOPES)
-    if "access_token" not in result:
-        raise Exception("Failed to acquire token: " + str(result.get("error_description")))
-    return result["access_token"]
+                else:
+                    print(f"Error processing {pdf}: {response.status_code}")
+                    break
 
-
-def fetch_target_emails(token):
-    headers = {"Authorization": f"Bearer {token}"}
-    subject_filter = os.getenv("EMAIL_SUBJECT")
-    url = f"https://graph.microsoft.com/v1.0/me/messages?$filter=receivedDateTime ge 1900-01-01T00:00:00Z and startswith(subject,'{subject_filter}')&$orderby=receivedDateTime desc&$top=1"
-    res = requests.get(url, headers=headers)
-    return res.json().get("value", [])
-
-def download_attachments(msg_id, token):
-    headers = {"Authorization": f"Bearer {token}"}
-    att_url = f"https://graph.microsoft.com/v1.0/me/messages/{msg_id}/attachments"
-    res = requests.get(att_url, headers=headers)
-    attachments = res.json().get("value", [])
-    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-
-    for att in attachments:
-        if att["@odata.type"] == "#microsoft.graph.fileAttachment" and att["name"].endswith(".pdf"):
-            file_path = os.path.join(DOWNLOAD_DIR, att["name"])
-            with open(file_path, "wb") as f:
-                f.write(base64.b64decode(att["contentBytes"]))
-            print(f"Saved PDF: {file_path}")
-
-
-def fetch_pdfs():
-    token = get_access_token()
-    emails = fetch_target_emails(token)
-    emails = fetch_target_emails(token)
-    if not emails:
-        print("No matching emails found.")
-        return
-    print(f"Found {len(emails)} matching emails.")
-    for msg in emails:
-        print(f" {msg['subject']}")
-        download_attachments(msg["id"], token)
+            except requests.RequestException as e:
+                wait_time = min(2 ** attempt, 60)
+                print(f"Request failed ({e}). Retrying in {wait_time} seconds...")
+                time.sleep(wait_time)
+                attempt += 1
+        else:
+            print(f"Failed to process {pdf} after {max_retries} retries.")
